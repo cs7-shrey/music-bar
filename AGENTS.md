@@ -24,15 +24,22 @@ binary on first launch, not at install time.
 ## Stack
 
 Electron Forge + Vite, React 19, Tailwind CSS v4, `cmdk` for the command list,
-`lucide-react` for icons. Browser control is AppleScript via `osascript`.
+`lucide-react` for icons. Browser control sends native macOS Apple Events
+through `AE.framework` (`src/main/apple-events.ts`, via `koffi`), with
+`osascript` only for creating new browser tabs/windows.
 
 ## Layout
 
 - `src/main/` — Electron main process. `launcher-window.ts` owns the floating
   panel (show/hide/position); `index.ts` wires the global shortcut and tray.
+- `src/main/apple-events.ts` — native macOS Apple Events (`AE.framework`) and
+  AppKit (`NSWorkspace` / `NSRunningApplication`) via `koffi`. Runs
+  `AESendMessage` on libuv's worker pool with a per-browser serial queue
+  (avoiding same-target Mach reply contention while keeping different browsers
+  in parallel), replacing `osascript` subprocess spawns and `.sdef` parsing.
 - `src/main/youtube-music.ts` — the YouTube Music bridge. Runs JavaScript in
-  YT Music tabs through each browser's AppleScript `execute javascript`
-  (works on background tabs). Requires View → Developer → Allow JavaScript
+  YT Music tabs through Chromium's `CrSu`/`ExJa` Apple Event (`execute javascript`,
+  works on background tabs). Requires View → Developer → Allow JavaScript
   from Apple Events in each browser. Scripts address each browser by bundle
   id (`BUNDLE_IDS`), never by name: macOS can resolve a name like "Brave
   Browser" to another app (Helium, on one Mac). No accessibility tree: Chromium only
@@ -82,8 +89,9 @@ Electron Forge + Vite, React 19, Tailwind CSS v4, `cmdk` for the command list,
   `rm ~/Library/Application\ Support/Music\ Bar/settings.json` and
   `tccutil reset AppleEvents dev.shrey.music-bar`.
 - `src/main/frontmost-app.ts` — reads and restores the frontmost app through
-  AppKit (JXA), no Automation permission needed. Opening YouTube Music brings
-  the browser forward; this puts the user's app back in front.
+  AppKit (`src/main/apple-events.ts`, `koffi`), no Automation permission needed.
+  Opening YouTube Music brings the browser forward; this puts the user's app
+  back in front.
 - `src/main/login-item.ts` — open at login, as a LaunchAgent the app writes
   to `~/Library/LaunchAgents/dev.shrey.music-bar.plist` (the file existing
   is the setting). Not Electron's login item: on macOS 13+ it can't say the
@@ -193,8 +201,8 @@ round trip through AppleScript into the browser tab.
 
 | Kind of action | Rule | Helper (`src/renderer/now-playing.tsx`) | Examples |
 |---|---|---|---|
-| Toggle (has an on/off state) | Flip the UI at once; send only the **final state** 300ms after presses stop. Main must *set* the state (idempotent), never toggle it. | `debouncedToggle` | play/pause (`setPlaying`), loop (`setLoop`) |
-| Heavy action (rebuilds the queue or replaces the song) | Debounce: only the **last** press in a burst runs, 300ms after presses stop. Related actions share a key so the last one wins. | `debounceAction(key, run)` | Start Radio (row and ⌘R), ⌘↵ radio from search (key `'radio'`) |
+| Toggle (has an on/off state) | Flip the UI and send the first press at once; coalesce follow-up presses within 150ms into one trailing send of the **final state** (skipped if it matches what was sent). Main must *set* the state (idempotent), never toggle it. | `debouncedToggle` | play/pause (`setPlaying`), loop (`setLoop`) |
+| Heavy action (rebuilds the queue or replaces the song) | Debounce: only the **last** press in a burst runs, 200ms after presses stop. Related actions share a key so the last one wins. | `debounceAction(key, run)` | Start Radio (row and ⌘R), ⌘↵ radio from search (key `'radio'`) |
 | Countable step (each press means one step) | No debounce: every press runs. | `act` | previous / next (⌘H / ⌘L) |
 | Additive, repeatable on purpose | No debounce. | — | ⇧↵ play next (queueing several songs is the point) |
 | One-off with a busy state | Ignore presses while it runs. | flag, e.g. `loadingTab`, `openingIn`, `openingTab`, `liking` | Load an inactive tab, open YouTube Music in a browser, go to the playing tab (cover, ⌘⇧O), like (⌘⇧L) |
@@ -204,7 +212,8 @@ Also:
   so even un-debounced presses reach the page in sequence.
 - Every action bumps `actionSeq`, so reads that started before it are
   discarded and can't overwrite the optimistic UI.
-- Search requests are debounced too (200ms, `useSuggestions` in `search.tsx`).
+- Search requests are debounced too (75ms, `useSuggestions` in `search.tsx`),
+  with in-flight cancellation and a 60s LRU cache in `youtube-music-search.ts`.
 - Until the first read after each open lands (`syncing`), the card shows
   state from the last open. Actions that depend on it (play/pause, loop,
   radio, going to the tab, like) are queued instead (`queue`): the button stays pressed, a second

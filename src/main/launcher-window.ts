@@ -2,6 +2,7 @@ import { app, BrowserWindow, screen } from 'electron'
 import { join } from 'path'
 import { IPC } from '../shared/ipc'
 import { markAsSystemDialog } from './system-dialog'
+import { prefetchFollowedNowPlaying } from './youtube-music'
 
 const WIDTH = 750
 const HEIGHT = 475
@@ -89,6 +90,9 @@ export function showLauncher(): void {
         Math.round(workArea.x + (workArea.width - WIDTH) / 2),
         Math.round(workArea.y + workArea.height * 0.22),
     )
+    // Start reading the followed tab immediately, in parallel with the
+    // renderer waking up and requesting it over IPC.
+    prefetchFollowedNowPlaying()
     window.show()
     window.focus()
     window.webContents.send(IPC.launcherShown)

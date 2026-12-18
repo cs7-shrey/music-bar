@@ -15,6 +15,23 @@ import type {
 } from '../shared/ipc'
 import { getSettings } from './settings'
 import { describe, logger } from './log'
+import { fetchArtwork } from './artwork'
+import {
+    AE_ERR_NO_SUCH_OBJECT,
+    AE_ERR_PROC_NOT_FOUND,
+    AE_ERR_TIMED_OUT,
+    AppleEventError,
+    activateAppByBundleId,
+    bringWindowToFront,
+    executeTabJs,
+    findTabsByUrlPrefix,
+    getActiveTabId,
+    getWindowMode,
+    getWindowTabIds,
+    isAppRunning,
+    probeActiveTab,
+    setActiveTabIndex,
+} from './apple-events'
 
 // Talks to YouTube Music by running JavaScript inside its tab through the
 // browser's AppleScript `execute javascript` command. This works on background
@@ -118,7 +135,8 @@ const READ_TRACK_JS = `(() => {
     const slider = document.querySelector('ytmusic-player-bar #progress-bar');
     // The new player's slider is a plain range input, in seconds.
     const range = !slider && document.querySelector('input.ytMusicMiniPlayerProgressBar');
-    const art = [...m.artwork].sort((a, b) => parseInt(b.sizes) - parseInt(a.sizes))[0];
+    const sortedArt = [...m.artwork].sort((a, b) => (parseInt(a.sizes) || 0) - (parseInt(b.sizes) || 0));
+    const art = sortedArt.find((a) => (parseInt(a.sizes) || 0) >= 184) || sortedArt[sortedArt.length - 1];
     return JSON.stringify({
         title: m.title,
         artist: m.artist,
@@ -260,96 +278,80 @@ function follow(track: Track): Track {
     followed = track.source
     lastUsedBrowser = track.source.browser
     followedTrack = track
+    if (track.artworkUrl) void fetchArtwork(track.artworkUrl).catch(() => {})
     return track
 }
 
-async function readBrowser(browser: BrowserName, timeoutMs?: number): Promise<BrowserRead> {
-    const now = Date.now()
-    const skipIds = [...inactiveUntil]
-        .filter(([key, retryAt]) => key.startsWith(`${browser}:`) && retryAt > now)
-        .map(([key]) => asString(key.split(':').at(-1)!))
-    // `tab` is a class name inside the browser's dictionary, so the separator
-    // is bound before entering the tell block. The `whose` filter finds YT
-    // Music tabs in one request instead of asking each tab for its URL.
-    const script = `
-set sep to character id 9
-set out to ""
-set skipIds to {${skipIds.join(', ')}}
-set ytTabs to 0
-if ${appRef(browser)} is running then
-    set out to "running" & linefeed
-    tell ${appRef(browser)}
-        repeat with w in windows
-            repeat with t in (tabs of w whose URL starts with ${asString(YT_MUSIC_URL)})
-                set ytTabs to ytTabs + 1
-                if skipIds contains (id of t as text) then
-                    set out to out & "skipped" & sep & (id of w as text) & sep & (id of t as text) & linefeed
-                else
-                    try
-                        with timeout of ${TAB_ANSWER_SECONDS} seconds
-                            set r to execute t javascript ${asString(READ_TRACK_JS)}
-                        end timeout
-                        if r is missing value then set r to ""
-                        set out to out & "tab" & sep & (id of w as text) & sep & (id of t as text) & sep & r & linefeed
-                    on error message number errorNumber
-                        if errorNumber is -1712 then
-                            set out to out & "unloaded" & sep & (id of w as text) & sep & (id of t as text) & linefeed
-                        else
-                            set out to out & "error" & sep & errorNumber & sep & message & linefeed
-                        end if
-                    end try
-                end if
-            end repeat
-        end repeat
-        if ytTabs is 0 then
-            try
-                with timeout of ${TAB_ANSWER_SECONDS} seconds
-                    execute (active tab of window 1) javascript "1"
-                end timeout
-                set out to out & "probe" & sep & "ok" & linefeed
-            on error message number errorNumber
-                set out to out & "probe" & sep & errorNumber & linefeed
-            end try
-        end if
-    end tell
-end if
-return out`
+// Reuses a fresh `getFollowedNowPlaying` read so the full `getNowPlaying`
+// scan that runs right after launcher open doesn't hit the same tab twice.
+const RECENT_READ_TTL_MS = 150
+let recentFollowedRead: { key: string; at: number; track: Track | null } | null = null
 
-    let output: string
+async function readBrowser(browser: BrowserName, timeoutMs?: number): Promise<BrowserRead> {
+    const bundleId = BUNDLE_IDS[browser]
+    if (!isAppRunning(bundleId)) return { browser, running: false, results: [] }
+
+    let tabs: { windowId: number; tabId: number }[]
     try {
-        output = await runAppleScript(script, timeoutMs)
+        tabs = await findTabsByUrlPrefix(bundleId, YT_MUSIC_URL, timeoutMs ?? 10_000)
     } catch (error) {
-        // Failing as a whole (e.g. not authorized) means the browser is open:
-        // the running check itself needs no permission.
+        if (error instanceof AppleEventError && error.code === AE_ERR_PROC_NOT_FOUND) {
+            return { browser, running: false, results: [] }
+        }
         const message = error instanceof Error ? error.message : String(error)
-        const code = message.match(/\((-?\d+)\)\s*$/)?.[1]
-        return { browser, running: true, results: [{ error: message, code: code ? Number(code) : null }] }
+        const code = error instanceof AppleEventError ? error.code : null
+        return { browser, running: true, results: [{ error: message, code }] }
     }
 
-    const lines = output.split('\n').filter(Boolean)
-    const running = lines[0] === 'running'
-    const probeLine = lines.find((line) => line.startsWith('probe\t'))
-    const probe = probeLine ? (probeLine.split('\t')[1] === 'ok' ? 'ok' : Number(probeLine.split('\t')[1])) : undefined
-    const results = lines.slice(running ? 1 : 0).filter((line) => line !== probeLine).map((line): TabResult => {
-            const [kind, ...rest] = line.split('\t')
-            if (kind === 'error') return { code: Number(rest[0]), error: rest.slice(1).join('\t') }
-            const [windowId, tabId, json] = rest
-            const source: TrackSource = { browser, windowId: Number(windowId), tabId: Number(tabId) }
-            if (kind === 'skipped') return { source, track: null, loaded: false }
-            if (kind === 'unloaded') {
-                // Busy: counts as loaded with nothing read, so the card keeps
-                // the followed tab's last track.
-                if (recentlyAnswered(source)) return { source, track: null, loaded: true, busy: true }
-                inactiveUntil.set(tabKey(source), Date.now() + INACTIVE_RETRY_MS)
-                return { source, track: null, loaded: false }
+    const now = Date.now()
+    const results: TabResult[] = []
+    for (const { windowId, tabId } of tabs) {
+        const source: TrackSource = { browser, windowId, tabId }
+        const key = tabKey(source)
+        if ((inactiveUntil.get(key) ?? 0) > now) {
+            results.push({ source, track: null, loaded: false })
+            continue
+        }
+        if (recentFollowedRead && recentFollowedRead.key === key && now - recentFollowedRead.at < RECENT_READ_TTL_MS) {
+            results.push({ source, track: recentFollowedRead.track, loaded: true })
+            continue
+        }
+        try {
+            const json = await executeTabJs(bundleId, windowId, tabId, READ_TRACK_JS, TAB_ANSWER_SECONDS * 1000)
+            inactiveUntil.delete(key)
+            lastAnswered.set(key, Date.now())
+            if (!json) {
+                results.push({ source, track: null, loaded: true })
+            } else {
+                const track: Track = { ...JSON.parse(json), source }
+                results.push({ source, track, loaded: true })
             }
-            inactiveUntil.delete(tabKey(source))
-            lastAnswered.set(tabKey(source), Date.now())
-            if (!json) return { source, track: null, loaded: true }
-            const track: Track = { ...JSON.parse(json), source }
-            return { source, track, loaded: true }
-        })
-    return { browser, running, results, probe }
+        } catch (error) {
+            if (error instanceof AppleEventError) {
+                if (error.code === AE_ERR_TIMED_OUT) {
+                    // Busy: counts as loaded with nothing read, so the card keeps
+                    // the followed tab's last track.
+                    if (recentlyAnswered(source)) {
+                        results.push({ source, track: null, loaded: true, busy: true })
+                    } else {
+                        inactiveUntil.set(key, Date.now() + INACTIVE_RETRY_MS)
+                        results.push({ source, track: null, loaded: false })
+                    }
+                    continue
+                }
+                if (error.code === AE_ERR_NO_SUCH_OBJECT) continue
+                results.push({ code: error.code, error: error.message })
+                continue
+            }
+            results.push({ code: null, error: describe(error) })
+        }
+    }
+
+    let probe: 'ok' | number | undefined
+    if (tabs.length === 0) {
+        probe = await probeActiveTab(bundleId, TAB_ANSWER_SECONDS * 1000)
+    }
+    return { browser, running: true, results, probe }
 }
 
 // Where each browser keeps its profiles, under ~/Library/Application Support.
@@ -458,7 +460,10 @@ function chooseNowPlaying(results: TabResult[]): NowPlaying {
         if (track) return { status: 'track', track: followedTab.busy ? { ...track, isLoading: true } : track }
     }
 
-    if (tracks[0]) return { status: 'track', track: tracks[0] }
+    if (tracks[0]) {
+        if (tracks[0].artworkUrl) void fetchArtwork(tracks[0].artworkUrl).catch(() => {})
+        return { status: 'track', track: tracks[0] }
+    }
 
     const unloaded = tabs.find((tab) => !tab.loaded)
     if (unloaded) return { status: 'unloaded', source: unloaded.source }
@@ -469,6 +474,42 @@ function chooseNowPlaying(results: TabResult[]): NowPlaying {
     return { status: 'none' }
 }
 
+// In-flight followed read kicked off the moment showLauncher() runs, so the
+// renderer's IPC call right after receives the result without waiting a round trip.
+let prefetchedFollowed: { promise: Promise<NowPlaying | null>; startedAt: number } | null = null
+
+async function readFollowedNowPlaying(): Promise<NowPlaying | null> {
+    const source = followed
+    if (!source || (inactiveUntil.get(tabKey(source)) ?? 0) > Date.now()) return null
+    try {
+        const json = await executeInTab(source, READ_TRACK_JS, TAB_ANSWER_SECONDS)
+        if (!json) {
+            recentFollowedRead = { key: tabKey(source), at: Date.now(), track: null }
+            return null
+        }
+        const track = follow({ ...JSON.parse(json), source })
+        recentFollowedRead = { key: tabKey(source), at: Date.now(), track }
+        return { status: 'track', track }
+    } catch {
+        return null
+    }
+}
+
+/** Starts reading the followed tab right when the launcher opens. */
+export function prefetchFollowedNowPlaying(): void {
+    if (!followed) return
+    const promise = readFollowedNowPlaying()
+    const entry = { promise, startedAt: Date.now() }
+    prefetchedFollowed = entry
+    void promise.finally(() => {
+        if (prefetchedFollowed === entry) {
+            setTimeout(() => {
+                if (prefetchedFollowed === entry) prefetchedFollowed = null
+            }, RECENT_READ_TTL_MS)
+        }
+    })
+}
+
 /**
  * Reads only the followed tab: one quick call instead of a full scan, so the
  * launcher shows current state the moment it opens and right after an action.
@@ -476,15 +517,12 @@ function chooseNowPlaying(results: TabResult[]): NowPlaying {
  * covers those cases.
  */
 export async function getFollowedNowPlaying(): Promise<NowPlaying | null> {
-    const source = followed
-    if (!source || (inactiveUntil.get(tabKey(source)) ?? 0) > Date.now()) return null
-    try {
-        const json = await executeInTab(source, READ_TRACK_JS, TAB_ANSWER_SECONDS)
-        if (!json) return null
-        return { status: 'track', track: follow({ ...JSON.parse(json), source }) }
-    } catch {
-        return null
+    if (prefetchedFollowed && Date.now() - prefetchedFollowed.startedAt < RECENT_READ_TTL_MS) {
+        const { promise } = prefetchedFollowed
+        prefetchedFollowed = null
+        return promise
     }
+    return readFollowedNowPlaying()
 }
 
 /** The tab to search and play in: the followed one, else any YT Music tab. */
@@ -496,43 +534,54 @@ export async function defaultTab(): Promise<TrackSource | null> {
 /**
  * Runs JavaScript in one specific tab and returns its result as text. A tab
  * that doesn't answer in time (often one Brave hasn't loaded) fails with
- * AppleScript's "AppleEvent timed out" error.
+ * AppleEvent timed out (-1712).
  */
 async function executeInTab(source: TrackSource, js: string, timeoutSeconds = 3): Promise<string> {
     // The source can come back from the renderer, so it goes through a strict
-    // check before it is spliced into a script.
+    // check before it is used in an Apple Event.
     if (!BROWSERS.includes(source.browser) || !Number.isInteger(source.windowId) || !Number.isInteger(source.tabId)) {
         throw new Error('Invalid tab')
     }
-    const result = await runAppleScript(`
-with timeout of ${timeoutSeconds} seconds
-    tell ${appRef(source.browser)}
-        execute (tab id ${source.tabId} of window id ${source.windowId}) javascript ${asString(js)}
-    end tell
-end timeout`)
+    const result = await executeTabJs(
+        BUNDLE_IDS[source.browser],
+        source.windowId,
+        source.tabId,
+        js,
+        timeoutSeconds * 1000,
+    )
     lastAnswered.set(tabKey(source), Date.now())
     return result
 }
 
-const ASYNC_POLL_MS = 80
+const ASYNC_POLL_START_MS = 15
+const ASYNC_POLL_MAX_MS = 30
 
 /**
  * Runs an async function body in a tab and returns what it resolves to.
  * `execute javascript` cannot await, so the body's promise parks its result
  * on the page's window and later calls collect it. The window object belongs
  * to the browser's isolated script world, which persists between calls but
- * is invisible to the page.
+ * is invisible to the page. `signal` is available inside `body` (e.g. for
+ * `fetch`) and aborts both the in-tab work and the poll loop.
  */
-export async function evaluateAsyncInTab(source: TrackSource, body: string, timeoutMs = 8000): Promise<string> {
+export async function evaluateAsyncInTab(
+    source: TrackSource,
+    body: string,
+    timeoutMs = 8000,
+    abortSignal?: AbortSignal,
+): Promise<string> {
+    if (abortSignal?.aborted) throw new Error('Aborted')
     const id = randomUUID()
     await executeInTab(
         source,
         `(() => {
             const slots = (window.__musicBar ??= {});
-            slots['${id}'] = { done: false };
+            const controller = new AbortController();
+            const signal = controller.signal;
+            slots['${id}'] = { done: false, abort: () => controller.abort() };
             (async () => { ${body} })().then(
-                (value) => { slots['${id}'] = { done: true, value: String(value) }; },
-                (error) => { slots['${id}'] = { done: true, error: String(error) }; },
+                (value) => { if (slots['${id}']) slots['${id}'] = { done: true, value: String(value) }; },
+                (error) => { if (slots['${id}']) slots['${id}'] = { done: true, error: String(error) }; },
             );
         })()`,
     )
@@ -541,17 +590,37 @@ export async function evaluateAsyncInTab(source: TrackSource, body: string, time
         const slot = window.__musicBar && window.__musicBar['${id}'];
         if (!slot || !slot.done) return '';
         delete window.__musicBar['${id}'];
-        return JSON.stringify(slot);
+        return JSON.stringify({ value: slot.value, error: slot.error });
     })()`
+    const cleanup = () => {
+        void executeInTab(
+            source,
+            `(() => {
+                const slot = window.__musicBar && window.__musicBar['${id}'];
+                if (slot) { slot.abort?.(); delete window.__musicBar['${id}']; }
+            })()`,
+            1,
+        ).catch(() => {})
+    }
+
     const deadline = Date.now() + timeoutMs
+    let pollMs = ASYNC_POLL_START_MS
     while (Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, ASYNC_POLL_MS))
+        await new Promise((resolve) => setTimeout(resolve, pollMs))
+        if (abortSignal?.aborted) {
+            cleanup()
+            throw new Error('Aborted')
+        }
         const output = await executeInTab(source, collect)
-        if (!output) continue
+        if (!output) {
+            pollMs = Math.min(ASYNC_POLL_MAX_MS, pollMs + 5)
+            continue
+        }
         const slot: { value?: string; error?: string } = JSON.parse(output)
         if (slot.error !== undefined) throw new Error(slot.error)
         return slot.value ?? ''
     }
+    cleanup()
     throw new Error('YouTube Music took too long to respond')
 }
 
@@ -560,7 +629,7 @@ let actionQueue: Promise<unknown> = Promise.resolve()
 
 const WAKE_TIMEOUT_MS = 3000
 const LOAD_TAB_TIMEOUT_MS = 10_000
-const SHOW_POLL_MS = 100
+const SHOW_POLL_MS = 25
 
 /**
  * Shows a tab in its window until `isReady` holds, then switches back to the
@@ -574,24 +643,11 @@ async function showTabUntil(
     timeoutMs: number,
     failure: string,
 ): Promise<void> {
-    const tell = (body: string) =>
-        runAppleScript(`
-tell ${appRef(source.browser)}
-    set w to window id ${source.windowId}
-${body}
-end tell`)
-    const indexOf = (tabId: string) => `
-    set i to 0
-    repeat with t in tabs of w
-        set i to i + 1
-        if (id of t as text) is "${tabId}" then exit repeat
-    end repeat`
-
-    const previousTabId = await tell(`
-    set previousTabId to id of active tab of w
-${indexOf(String(source.tabId))}
-    set active tab index of w to i
-    return previousTabId as text`)
+    const bundleId = BUNDLE_IDS[source.browser]
+    const previousTabId = await getActiveTabId(bundleId, source.windowId)
+    const tabIds = await getWindowTabIds(bundleId, source.windowId)
+    const targetIndex = tabIds.indexOf(source.tabId) + 1
+    if (targetIndex > 0) await setActiveTabIndex(bundleId, source.windowId, targetIndex)
     try {
         const deadline = Date.now() + timeoutMs
         while (Date.now() < deadline) {
@@ -601,13 +657,13 @@ ${indexOf(String(source.tabId))}
         throw new Error(failure)
     } finally {
         // Switch back only if the user hasn't moved to another tab meanwhile.
-        // Brave reports tab ids as text, so they're compared as text.
-        if (/^\d+$/.test(previousTabId)) {
-            await tell(`
-    if (id of active tab of w as text) is "${source.tabId}" then
-${indexOf(previousTabId)}
-        set active tab index of w to i
-    end if`)
+        if (previousTabId !== null && previousTabId !== source.tabId) {
+            const currentTabId = await getActiveTabId(bundleId, source.windowId).catch(() => null)
+            if (currentTabId === source.tabId) {
+                const currentIds = await getWindowTabIds(bundleId, source.windowId).catch((): number[] => [])
+                const prevIndex = currentIds.indexOf(previousTabId) + 1
+                if (prevIndex > 0) await setActiveTabIndex(bundleId, source.windowId, prevIndex).catch(() => {})
+            }
         }
     }
 }
@@ -617,9 +673,9 @@ ${indexOf(previousTabId)}
 // this far apart, means Chromium is holding it.
 const WAKE_RECHECK_MS = 600
 
-async function wakeIfAsleep(source: TrackSource): Promise<void> {
+async function wakeIfAsleep(source: TrackSource, alreadyAsleep = false): Promise<void> {
     const isAsleep = async () => (await executeInTab(source, `String(${IS_ASLEEP_JS})`)) === 'true'
-    if (!(await isAsleep())) return
+    if (!alreadyAsleep && !(await isAsleep())) return
     await new Promise((resolve) => setTimeout(resolve, WAKE_RECHECK_MS))
     if (!(await isAsleep())) return
     log.info('tab asleep, showing it to wake its media', source)
@@ -710,7 +766,30 @@ async function runInTab(source: TrackSource, js: string, { wake = false, async =
         followedTrack = null
     }
     lastUsedBrowser = source.browser
+    recentFollowedRead = null
     await enqueue(async () => {
+        if (wake && !async) {
+            // Fast path: fold autoplay-allowed check, the action itself, and
+            // the asleep check into ONE Apple Event (~8ms instead of 4 calls).
+            const outcome = await executeInTab(
+                source,
+                `(() => {
+                    if (!(window.__musicBarPlayed || navigator.userActivation.hasBeenActive)) return 'needs-probe';
+                    ${js};
+                    return (${IS_ASLEEP_JS}) ? 'asleep' : 'ok';
+                })()`,
+            )
+            if (outcome === 'ok') return
+            if (outcome === 'asleep') {
+                await wakeIfAsleep(source, true)
+                return
+            }
+            // Cold tab that hasn't played or been clicked yet: probe first.
+            const blocked = await isPlaybackBlocked(source)
+            await executeInTab(source, js)
+            if (!blocked) await wakeIfAsleep(source)
+            return
+        }
         const blocked = wake && (await isPlaybackBlocked(source))
         if (async) await evaluateAsyncInTab(source, js)
         else await executeInTab(source, js)
@@ -726,18 +805,12 @@ export async function showTab(source: TrackSource): Promise<void> {
     if (!BROWSERS.includes(source.browser) || !Number.isInteger(source.windowId) || !Number.isInteger(source.tabId)) {
         throw new Error('Invalid tab')
     }
-    await runAppleScript(`
-tell ${appRef(source.browser)}
-    set w to window id ${source.windowId}
-    set i to 0
-    repeat with t in tabs of w
-        set i to i + 1
-        if (id of t as text) is "${source.tabId}" then exit repeat
-    end repeat
-    set active tab index of w to i
-    set index of w to 1
-    activate
-end tell`)
+    const bundleId = BUNDLE_IDS[source.browser]
+    const tabIds = await getWindowTabIds(bundleId, source.windowId)
+    const index = tabIds.indexOf(source.tabId) + 1
+    if (index > 0) await setActiveTabIndex(bundleId, source.windowId, index)
+    await bringWindowToFront(bundleId, source.windowId)
+    activateAppByBundleId(bundleId)
 }
 
 export async function control(source: TrackSource, action: PlayerControl): Promise<void> {
@@ -772,32 +845,58 @@ export async function setLoop(source: TrackSource, enabled: boolean): Promise<vo
     if (typeof enabled !== 'boolean') throw new Error('Invalid loop request')
     // The repeat button only cycles (off → all → one → off), so click until
     // the mode matches; three clicks cover the whole cycle. The old player
-    // bar shows a click at once, the new player a render later, so each
-    // click waits for the mode to change. The mode from before looping lives
-    // on the page so each tab restores its own.
-    await runInTab(
-        source,
-        `const button = document.querySelector('${REPEAT_BUTTON}');
-        if (!button) return;
-        const readMode = () => ${REPEAT_MODE_JS};
-        const mode = readMode();
-        let target = 'ONE';
-        if (${enabled}) {
-            if (mode !== 'ONE') window.__musicBarModeBeforeLoop = mode;
-        } else {
-            if (mode !== 'ONE') return;
-            target = window.__musicBarModeBeforeLoop === 'ALL' ? 'ALL' : 'NONE';
-            delete window.__musicBarModeBeforeLoop;
-        }
-        for (let i = 0; i < 3 && readMode() !== target; i++) {
-            const before = readMode();
-            button.click();
-            for (let wait = 0; wait < 20 && readMode() === before; wait++) {
-                await new Promise((resolve) => setTimeout(resolve, 50));
+    // bar updates synchronously on click (done in one Apple Event); the new
+    // player updates a render later, so only that case falls back to async.
+    if (!followed || !isSameTab(followed, source)) {
+        followed = source
+        followedTrack = null
+    }
+    lastUsedBrowser = source.browser
+    recentFollowedRead = null
+    await enqueue(async () => {
+        const fast = await executeInTab(
+            source,
+            `(() => {
+                const button = document.querySelector('${REPEAT_BUTTON}');
+                if (!button) return 'done';
+                const readMode = () => ${REPEAT_MODE_JS};
+                const mode = readMode();
+                let target = 'ONE';
+                if (${enabled}) {
+                    if (mode !== 'ONE') window.__musicBarModeBeforeLoop = mode;
+                } else {
+                    if (mode !== 'ONE') return 'done';
+                    target = window.__musicBarModeBeforeLoop === 'ALL' ? 'ALL' : 'NONE';
+                    delete window.__musicBarModeBeforeLoop;
+                }
+                for (let i = 0; i < 3 && readMode() !== target; i++) {
+                    const before = readMode();
+                    button.click();
+                    if (readMode() === before) return 'async:' + target;
+                }
+                return readMode() === target ? 'done' : 'async:' + target;
+            })()`,
+        )
+        if (!fast.startsWith('async:')) return
+        const target = fast.slice(6)
+        await evaluateAsyncInTab(
+            source,
+            `const button = document.querySelector('${REPEAT_BUTTON}');
+            if (!button) return;
+            const readMode = () => ${REPEAT_MODE_JS};
+            const target = ${JSON.stringify(target)};
+            for (let wait = 0; wait < 12 && readMode() !== target; wait++) {
+                await new Promise((resolve) => setTimeout(resolve, 25));
             }
-        }`,
-        { async: true },
-    )
+            for (let i = 0; i < 3 && readMode() !== target; i++) {
+                const before = readMode();
+                button.click();
+                for (let wait = 0; wait < 20 && readMode() === before; wait++) {
+                    await new Promise((resolve) => setTimeout(resolve, 25));
+                }
+            }`,
+        )
+    })
 }
 
 const VIDEO_ID = /^[\w-]{11}$/
@@ -813,8 +912,24 @@ const VIDEO_ID = /^[\w-]{11}$/
  */
 export const INNERTUBE_JS = `
     const innerTube = async (endpoint, payload) => {
-        const html = [...document.scripts].map((script) => script.textContent).join(' ');
-        const config = (key) => (html.match(new RegExp('"' + key + '":"([^"]+)"')) || [])[1];
+        let client = window.__musicBarInnerTubeClient;
+        if (!client) {
+            let text = '';
+            for (const script of document.scripts) {
+                const content = script.textContent || '';
+                if (content.includes('INNERTUBE_CLIENT_VERSION')) { text = content; break; }
+            }
+            const config = (key) => (text.match(new RegExp('"' + key + '":"([^"]+)"')) || [])[1];
+            const clientVersion = config('INNERTUBE_CLIENT_VERSION');
+            client = {
+                clientName: 'WEB_REMIX',
+                clientVersion,
+                hl: config('HL'),
+                gl: config('GL'),
+                visitorData: config('VISITOR_DATA'),
+            };
+            if (clientVersion) window.__musicBarInnerTubeClient = client;
+        }
         const cookie = (name) => (document.cookie.match(new RegExp('(?:^|; )' + name + '=([^;]+)')) || [])[1];
         const headers = { 'Content-Type': 'application/json' };
         const sapisid = cookie('SAPISID') || cookie('__Secure-3PAPISID');
@@ -826,18 +941,12 @@ export const INNERTUBE_JS = `
             headers['X-Origin'] = location.origin;
             headers['X-Goog-AuthUser'] = '0';
         }
-        const context = { client: {
-            clientName: 'WEB_REMIX',
-            clientVersion: config('INNERTUBE_CLIENT_VERSION'),
-            hl: config('HL'),
-            gl: config('GL'),
-            visitorData: config('VISITOR_DATA'),
-        } };
         const response = await fetch('/youtubei/v1/' + endpoint + '?prettyPrint=false', {
             method: 'POST',
             credentials: 'include',
             headers,
-            body: JSON.stringify({ context, ...payload }),
+            body: JSON.stringify({ context: { client }, ...payload }),
+            signal: typeof signal !== 'undefined' ? signal : undefined,
         });
         if (!response.ok) throw new Error('YouTube Music ' + endpoint + ' failed (' + response.status + ')');
         return await response.text();
@@ -974,7 +1083,7 @@ const SILENT_PRIMER_JS = `(() => {
 })()`
 const OPEN_TAB_TIMEOUT_MS = 15_000
 const SHOW_TAB_TIMEOUT_MS = 3000
-const OPEN_TAB_POLL_MS = 100
+const OPEN_TAB_POLL_MS = 35
 
 /** Runs a check in a tab, false while the tab can't answer (e.g. mid-navigation). */
 async function checkInTab(source: TrackSource, js: string): Promise<boolean> {
@@ -1116,9 +1225,7 @@ function likeJs(videoId: string): string {
 
 /** Whether the tab is in a private (incognito) window. */
 async function isPrivate(source: TrackSource): Promise<boolean> {
-    const mode = await runAppleScript(`tell ${appRef(source.browser)} to get mode of window id ${source.windowId}`).catch(
-        () => 'normal',
-    )
+    const mode = await getWindowMode(BUNDLE_IDS[source.browser], source.windowId).catch(() => 'normal')
     return mode === 'incognito'
 }
 
@@ -1176,12 +1283,36 @@ export async function likeNowPlaying(
 ): Promise<LikeResult> {
     let result: LikeResult | undefined
     await enqueue(async () => {
-        const videoId = await executeInTab(source, CURRENT_VIDEO_ID_JS)
-        if (!VIDEO_ID.test(videoId)) throw new Error('No song to like')
         if (!(await isPrivate(source))) {
+            // Fast path: read the video id and click the ready player-bar like
+            // button in ONE Apple Event (~8ms instead of 3+ round trips).
+            const fast = await executeInTab(
+                source,
+                `(() => {
+                    const videoId = ${CURRENT_VIDEO_ID_JS};
+                    if (!videoId || !${VIDEO_ID}.test(videoId)) return 'none';
+                    const button = document.querySelector('ytmusic-player-bar ytmusic-like-button-renderer');
+                    const likeButton = button?.querySelector('#button-shape-like button');
+                    if (button?.hasAttribute('like-status') && likeButton) {
+                        if (button.getAttribute('like-status') === 'LIKE') return 'alreadyLiked';
+                        likeButton.click();
+                        return 'liked';
+                    }
+                    return 'async:' + videoId;
+                })()`,
+            )
+            if (fast === 'none') throw new Error('No song to like')
+            if (fast === 'liked' || fast === 'alreadyLiked') {
+                result = { status: fast }
+                return
+            }
+            const videoId = fast.startsWith('async:') ? fast.slice(6) : ''
+            if (!VIDEO_ID.test(videoId)) throw new Error('No song to like')
             result = { status: await likeIn(source, videoId) }
             return
         }
+        const videoId = await executeInTab(source, CURRENT_VIDEO_ID_JS)
+        if (!VIDEO_ID.test(videoId)) throw new Error('No song to like')
         const { source: tab, opened } = await songInNormalTab(source.browser, videoId, afterTabMade)
         log.info(opened ? 'opened the private song in a normal tab' : 'found the private song in a normal tab', tab)
         if (opened) {

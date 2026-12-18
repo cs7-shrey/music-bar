@@ -1,7 +1,9 @@
 import { execFile } from 'child_process'
+import { activateAppByPid, getFrontmostApp } from './apple-events'
 
-// Reads and restores the frontmost app through AppKit (JXA), which needs no
-// Automation permission, unlike asking System Events.
+// Reads and restores the frontmost app directly through AppKit (koffi ObjC
+// runtime), which needs no Automation permission and runs in ~0.05ms instead
+// of spawning JXA `osascript` subprocesses.
 
 export interface FrontmostApp {
     pid: number
@@ -9,7 +11,7 @@ export interface FrontmostApp {
 }
 
 const ACTIVATE_TIMEOUT_MS = 1000
-const ACTIVATE_POLL_MS = 50
+const ACTIVATE_POLL_MS = 15
 
 function run(file: string, args: string[]): Promise<string> {
     return new Promise((resolve, reject) => {
@@ -20,17 +22,9 @@ function run(file: string, args: string[]): Promise<string> {
     })
 }
 
-function jxa(script: string): Promise<string> {
-    return run('osascript', ['-l', 'JavaScript', '-e', `ObjC.import('AppKit');\n${script}`])
-}
-
 export async function frontmostApp(): Promise<FrontmostApp | null> {
     try {
-        const [pid, bundleId] = (
-            await jxa(`const app = $.NSWorkspace.sharedWorkspace.frontmostApplication;
-app.processIdentifier + '\\t' + (app.bundleIdentifier.js || '')`)
-        ).split('\t')
-        return Number(pid) ? { pid: Number(pid), bundleId } : null
+        return getFrontmostApp()
     } catch {
         return null
     }
@@ -52,8 +46,7 @@ async function becameFrontmost(app: FrontmostApp): Promise<boolean> {
  */
 export async function activateApp(app: FrontmostApp): Promise<boolean> {
     try {
-        await jxa(`$.NSRunningApplication.runningApplicationWithProcessIdentifier(${app.pid})
-    .activateWithOptions($.NSApplicationActivateIgnoringOtherApps)`)
+        activateAppByPid(app.pid)
         if (await becameFrontmost(app)) return true
         if (!app.bundleId) return false
         await run('open', ['-b', app.bundleId])
