@@ -11,21 +11,52 @@ const log = logger('search')
 
 const MAX_SUGGESTIONS = 3
 const MAX_SONGS = 5
+const CACHE_TTL_MS = 60_000
+const CACHE_MAX = 60
+
+type SearchKind = 'suggest' | 'search'
+
+const cache = new Map<string, { results: SearchResults; at: number }>()
+const activeControllers: Record<SearchKind, AbortController | null> = { suggest: null, search: null }
+
+function readCache(key: string): SearchResults | null {
+    const entry = cache.get(key)
+    if (!entry) return null
+    if (Date.now() - entry.at > CACHE_TTL_MS) {
+        cache.delete(key)
+        return null
+    }
+    // Refresh LRU order.
+    cache.delete(key)
+    cache.set(key, entry)
+    return entry.results
+}
+
+function writeCache(key: string, results: SearchResults): void {
+    if (results.status !== 'ok') return
+    cache.delete(key)
+    cache.set(key, { results, at: Date.now() })
+    if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value!)
+}
 
 /** Async function body that POSTs to an InnerTube endpoint and returns the response text. */
 function innerTubeRequest(endpoint: string, payload: Record<string, string>): string {
     return `${INNERTUBE_JS} return await innerTube(${JSON.stringify(endpoint)}, ${JSON.stringify(payload)});`
 }
 
-async function requestInTab(endpoint: string, payload: Record<string, string>): Promise<unknown> {
+async function requestInTab(
+    endpoint: string,
+    payload: Record<string, string>,
+    signal?: AbortSignal,
+): Promise<unknown> {
     const tab = await defaultTab()
     if (!tab) throw new Error('Open YouTube Music in Brave, Chrome or Helium')
-    return JSON.parse(await evaluateAsyncInTab(tab, innerTubeRequest(endpoint, payload)))
+    return JSON.parse(await evaluateAsyncInTab(tab, innerTubeRequest(endpoint, payload), 8000, signal))
 }
 
 export async function suggest(query: string): Promise<SearchResults> {
-    return run(query, async (input) => {
-        const response = (await requestInTab('music/get_search_suggestions', { input })) as SuggestionsResponse
+    return run('suggest', query, async (input, signal) => {
+        const response = (await requestInTab('music/get_search_suggestions', { input }, signal)) as SuggestionsResponse
         const sections = response.contents?.map((content) => content.searchSuggestionsSectionRenderer) ?? []
         const items = sections.flatMap((section) => section?.contents ?? [])
         const suggestions = items.flatMap((item) => {
@@ -45,8 +76,8 @@ export async function suggest(query: string): Promise<SearchResults> {
 }
 
 export async function search(query: string): Promise<SearchResults> {
-    return run(query, async (searchQuery) => {
-        const response = (await requestInTab('search', { query: searchQuery })) as SearchResponse
+    return run('search', query, async (searchQuery, signal) => {
+        const response = (await requestInTab('search', { query: searchQuery }, signal)) as SearchResponse
         const sections =
             response.contents?.tabbedSearchResultsRenderer?.tabs?.[0]?.tabRenderer?.content?.sectionListRenderer
                 ?.contents ?? []
@@ -64,15 +95,33 @@ export async function search(query: string): Promise<SearchResults> {
     })
 }
 
-async function run(query: string, perform: (query: string) => Promise<SearchResults>): Promise<SearchResults> {
+async function run(
+    kind: SearchKind,
+    query: string,
+    perform: (query: string, signal: AbortSignal) => Promise<SearchResults>,
+): Promise<SearchResults> {
     const trimmed = typeof query === 'string' ? query.trim() : ''
     if (!trimmed) return { status: 'ok', suggestions: [], songs: [] }
+    const cacheKey = `${kind}:${trimmed.toLowerCase()}`
+    const cached = readCache(cacheKey)
+    if (cached) return cached
+
+    // Cancel any older in-flight request of the same kind so fast typing
+    // doesn't pile up stale tab polls or fetches.
+    activeControllers[kind]?.abort()
+    const controller = new AbortController()
+    activeControllers[kind] = controller
     try {
-        return await perform(trimmed)
+        const results = await perform(trimmed, controller.signal)
+        writeCache(cacheKey, results)
+        return results
     } catch (error) {
+        if (controller.signal.aborted) return { status: 'ok', suggestions: [], songs: [] }
         // The query stays out of the log.
         log.warn(`search failed: ${describe(error)}`)
         return { status: 'error', message: describe(error) }
+    } finally {
+        if (activeControllers[kind] === controller) activeControllers[kind] = null
     }
 }
 

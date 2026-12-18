@@ -3,9 +3,9 @@ import { Command } from 'cmdk'
 import { Music2, Play, Search } from 'lucide-react'
 import type { SearchResults, SearchSong } from '../shared/ipc'
 
-// Waits for a pause in typing before asking YouTube Music; each request runs
-// a script in the browser and takes about a second.
-const SUGGEST_DEBOUNCE_MS = 200
+// Short pause before asking YouTube Music so rapid keystrokes coalesce;
+// superseded requests are aborted in main.
+const SUGGEST_DEBOUNCE_MS = 75
 
 const suggest = (query: string) => window.musicBar.suggest(query)
 const search = (query: string) => window.musicBar.search(query)

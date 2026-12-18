@@ -14,18 +14,19 @@ import type {
 const POLL_MS = 2000
 // While a song loads, reads come this often, so "Fetching…" ends soon after
 // the song starts instead of up to a full poll later.
-const LOADING_POLL_MS = 400
+const LOADING_POLL_MS = 180
 // After an action, the acted-on tab is re-read this often until the change
 // shows (or the timeout passes), instead of waiting for the next poll.
-const SETTLE_POLL_MS = 250
+const SETTLE_POLL_MS = 60
 const SETTLE_TIMEOUT_MS = 4000
 // The card dims only if the first read after opening takes longer than this,
 // so a fast read doesn't flash it dim and back.
 const STALE_DIM_DELAY_MS = 300
-// Rapid presses of play/pause or loop only flip the UI; the page gets the
-// final state once the presses stop. Other debounced actions (see
-// debounceAction) wait the same time and run only the last press.
-const TOGGLE_DEBOUNCE_MS = 300
+// First press of play/pause or loop sends right away; further presses within
+// this window coalesce into one trailing send of the final state.
+const TOGGLE_COOLDOWN_MS = 150
+// Heavy actions (see debounceAction) wait this long and run only the last press.
+const HEAVY_DEBOUNCE_MS = 200
 // How long a skip button shows as pressed, so ⌘H/⌘L look like a click.
 const PRESS_FLASH_MS = 160
 // A pressed button whose action waits for the launcher's first read: a white
@@ -73,6 +74,8 @@ export function useNowPlaying({ notify }: { notify: (message: string) => void })
     const actionSeq = useRef(0)
     const actionsInFlight = useRef(0)
     const toggleTimers = useRef<Partial<Record<Toggle, ReturnType<typeof setTimeout>>>>({})
+    const toggleTrailing = useRef<Partial<Record<Toggle, boolean>>>({})
+    const toggleSent = useRef<Partial<Record<Toggle, boolean>>>({})
     // The track as last rendered, including optimistic flips; debounced
     // toggles read their final target from it.
     const latestTrack = useRef<Track | null>(null)
@@ -222,34 +225,58 @@ export function useNowPlaying({ notify }: { notify: (message: string) => void })
     }
 
     /**
-     * Flips the UI now and sends the final state once presses stop, so
-     * pause-then-resume in quick succession sends nothing the page notices.
-     * The pending toggle counts as in flight, which keeps polls from
-     * overwriting the optimistic state meanwhile.
+     * Flips the UI and sends the first press right away (0ms delay), then
+     * coalesces rapid follow-up presses within TOGGLE_COOLDOWN_MS into a
+     * single trailing send of the final state (skipping it if the final state
+     * already matches what was sent).
      */
     const debouncedToggle = (
         key: Toggle,
         flip: (track: Track) => Track,
+        stateOf: (track: Track) => boolean,
         send: (target: Track) => Promise<void>,
         isDone: (target: Track, track: Track) => boolean,
     ) => {
-        if (!latestTrack.current) return
+        const current = latestTrack.current
+        if (!current) return
+        const target = flip(current)
+        latestTrack.current = target
         applyOptimistic(flip)
-        const pending = toggleTimers.current[key]
-        if (pending) clearTimeout(pending)
-        else actionsInFlight.current++
-        toggleTimers.current[key] = setTimeout(() => {
-            delete toggleTimers.current[key]
-            const target = latestTrack.current
-            if (!target) {
-                actionsInFlight.current--
-                return
-            }
+
+        const armCooldown = () => {
+            clearTimeout(toggleTimers.current[key])
+            toggleTimers.current[key] = setTimeout(() => {
+                delete toggleTimers.current[key]
+                if (!toggleTrailing.current[key]) return
+                delete toggleTrailing.current[key]
+                const finalTarget = latestTrack.current
+                if (!finalTarget || stateOf(finalTarget) === toggleSent.current[key]) {
+                    actionsInFlight.current--
+                    return
+                }
+                toggleSent.current[key] = stateOf(finalTarget)
+                void runAction(
+                    () => send(finalTarget),
+                    (track) => isDone(finalTarget, track),
+                )
+            }, TOGGLE_COOLDOWN_MS)
+        }
+
+        if (!toggleTimers.current[key]) {
+            toggleSent.current[key] = stateOf(target)
+            actionsInFlight.current++
             void runAction(
                 () => send(target),
                 (track) => isDone(target, track),
             )
-        }, TOGGLE_DEBOUNCE_MS)
+            armCooldown()
+            return
+        }
+        if (!toggleTrailing.current[key]) {
+            toggleTrailing.current[key] = true
+            actionsInFlight.current++
+        }
+        armCooldown()
     }
 
     const track = state?.status === 'track' ? state.track : null
@@ -270,7 +297,7 @@ export function useNowPlaying({ notify }: { notify: (message: string) => void })
         pendingActions.current[key] = setTimeout(() => {
             delete pendingActions.current[key]
             run()
-        }, TOGGLE_DEBOUNCE_MS)
+        }, HEAVY_DEBOUNCE_MS)
     }
 
     const [pressed, setPressed] = useState<PlayerControl | null>(null)
@@ -295,6 +322,7 @@ export function useNowPlaying({ notify }: { notify: (message: string) => void })
             : debouncedToggle(
                   'play',
                   (current) => ({ ...current, isPlaying: !current.isPlaying }),
+                  (current) => current.isPlaying,
                   (target) => window.musicBar.setPlaying(target.source, target.isPlaying),
                   (target, next) => next.isPlaying === target.isPlaying,
               )
@@ -309,6 +337,7 @@ export function useNowPlaying({ notify }: { notify: (message: string) => void })
               debouncedToggle(
                   'loop',
                   (current) => ({ ...current, repeatMode: current.repeatMode === 'ONE' ? 'NONE' : 'ONE' }),
+                  (current) => current.repeatMode === 'ONE',
                   (target) => window.musicBar.setLoop(target.source, target.repeatMode === 'ONE'),
                   (target, next) => (next.repeatMode === 'ONE') === (target.repeatMode === 'ONE'),
               )
@@ -991,6 +1020,11 @@ export interface ArtworkState {
 
 const NO_ARTWORK: ArtworkState = { src: null, status: 'none', color: FALLBACK_COLOR }
 
+// Decoded artwork and dominant header color by URL, so revisiting a song or
+// reopening the launcher never re-IPCs, re-decodes, or re-samples pixels.
+const ARTWORK_CACHE_MAX = 30
+const artworkCache = new Map<string, { src: string; color: string }>()
+
 /**
  * Loads the artwork once for both the image and the header color. The main
  * process downloads it (see artwork.ts for why, and for the retries), so the
@@ -1000,8 +1034,10 @@ export function useArtwork(url: string | null): ArtworkState {
     const [loaded, setLoaded] = useState<{ url: string; src: string; color: string } | null>(null)
     const [failedUrl, setFailedUrl] = useState<string | null>(null)
 
+    const cached = url ? artworkCache.get(url) : undefined
+
     useEffect(() => {
-        if (!url) return
+        if (!url || artworkCache.has(url)) return
         let cancelled = false
         void (async () => {
             try {
@@ -1010,7 +1046,10 @@ export function useArtwork(url: string | null): ArtworkState {
                 const image = new Image()
                 image.src = src
                 await image.decode()
-                if (!cancelled) setLoaded({ url, src, color: dominantColor(image) })
+                const entry = { src, color: dominantColor(image) }
+                artworkCache.set(url, entry)
+                if (artworkCache.size > ARTWORK_CACHE_MAX) artworkCache.delete(artworkCache.keys().next().value!)
+                if (!cancelled) setLoaded({ url, ...entry })
             } catch (error) {
                 console.warn(`[music-bar] artwork failed: ${url}`, error)
                 if (!cancelled) setFailedUrl(url)
@@ -1022,6 +1061,7 @@ export function useArtwork(url: string | null): ArtworkState {
     }, [url])
 
     if (!url) return NO_ARTWORK
+    if (cached) return { src: cached.src, status: 'loaded', color: cached.color }
     if (loaded?.url === url) return { src: loaded.src, status: 'loaded', color: loaded.color }
     // Failed: the fallback, not the previous song's color, which no longer matches.
     if (failedUrl === url) return { src: null, status: 'failed', color: FALLBACK_COLOR }
